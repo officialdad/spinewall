@@ -79,6 +79,15 @@ is added, removed or its geometry changes, it retires the affected window and st
 it again on the new output, so a display reconfigure never leaves a surface orphaned
 on a vanished output drawing nothing.
 
+Qt WebEngine leaks native memory in each `spinewall-view` process for every frame it
+paints. Spinewall cannot fix the leak, so it slows and bounds it:
+
+- The page caps drawing at 30 fps (`FRAME_INTERVAL_MS`), for one character and for several.
+- On each poll the supervisor reads `RssAnon + RssShmem + VmSwap` from `/proc/<pid>/status`
+  for every window. Above 1.5 GiB (`memoryLimit`) it stops that window with SIGTERM and the
+  restart path relaunches it. `VmRSS` is not used, because it falls under memory pressure
+  and hides the leak.
+
 The launcher uses `LayerBottom`, proven on KDE Plasma 6 Wayland: the surface sits
 above Plasma's desktop windows and below normal windows. `--layer background` is
 available for a compositor that wants the wallpaper layer instead.
