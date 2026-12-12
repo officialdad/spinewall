@@ -2560,6 +2560,20 @@ function renderChars() {
   }
 }
 
+// The player paints on every refresh and leaks native memory per painted frame. It reschedules itself by
+// calling this.drawFrame, so a wrapper that defers early frames caps the rate across the player versions.
+function capPlayerFrames(p) {
+  const drawFrame = p.drawFrame;
+  if (typeof drawFrame !== "function") return;
+  let last = 0;
+  p.drawFrame = function (...args) {
+    const now = performance.now();
+    if (now - last < FRAME_INTERVAL_MS.few - 2) { requestAnimationFrame(() => this.drawFrame(...args)); return; }
+    last = now;
+    return drawFrame.apply(this, args);
+  };
+}
+
 function load(modelId, animation) {
   const model = models.find(m => m.id === modelId) || models[0];
   if (!model) return;
@@ -2579,6 +2593,7 @@ function load(modelId, animation) {
     mipmaps: false,
     showControls: false,
     success: p => {
+      capPlayerFrames(p);
       // The player assumes a premultiplied atlas before it reads the atlas. A straight-alpha atlas drawn that way
       // shows the colour under transparent pixels, which leaves white lines and a haze around each region.
       // The 3.x players were already set to straight alpha above and have no such asset manager.
