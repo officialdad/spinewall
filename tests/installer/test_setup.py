@@ -7,14 +7,17 @@ wallpaper on the default port is never touched: every run uses its own port.
 These tests need a Go toolchain to build the binary. They skip without one.
 """
 
+import fcntl
 import json
 import os
 import pty
 import select
 import shutil
 import signal
+import struct
 import subprocess
 import tempfile
+import termios
 import time
 import unittest
 from pathlib import Path
@@ -112,12 +115,14 @@ class Harness(unittest.TestCase):
             timeout=60,
         )
 
-    def drive_pty(self, keys, *flags, timeout=45):
-        """Run setup under a pty and send keys. Returns the terminal output."""
+    def drive_pty(self, prompts, *flags):
+        """Run setup under a pty and answer each prompt. Returns the terminal output."""
         argv = [str(BINARY), "setup", *flags]
         pid, fd = pty.fork()
         if pid == 0:
             os.execvpe(argv[0], argv, self.env())
+        # A pty starts at 0x0, and the forms draw blank at that size.
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 160, 0, 0))
         output = b""
 
         def drain(seconds):
@@ -136,27 +141,24 @@ class Harness(unittest.TestCase):
                 output += chunk
             return True
 
-        def settle(limit=8.0, quiet=0.8):
-            # A key sent before its form is drawn is lost, so wait for new
-            # output, then for the screen to go quiet, before the next key.
-            start = len(output)
+        def wait_for(marker, limit):
+            # Sending a key on a quiet screen is racy on a loaded runner: the
+            # form may not be drawn yet and the key is lost. Wait for the
+            # prompt's own text instead.
             end = time.time() + limit
-            while time.time() < end:
-                seen = len(output)
-                if not drain(quiet):
-                    return False
-                if len(output) > start and len(output) == seen:
-                    return True
-            return True
+            while marker not in output and time.time() < end:
+                if not drain(0.2):
+                    break
+            return marker in output
 
         try:
-            settle(limit=15.0)
-            for key in keys:
+            for marker, key, limit in prompts:
+                if not wait_for(marker, limit):
+                    continue
+                drain(0.3)
                 try:
                     os.write(fd, key)
                 except OSError:
-                    break
-                if not settle():
                     break
             for _ in range(60):
                 if not drain(0.3):
@@ -208,19 +210,24 @@ class SetupYes(Harness):
 
 
 class SetupInteractive(Harness):
-    # Consent "y", Enter to keep the default models folder, Enter on the backend
-    # select, then "n" for the systemd unit when that prompt appears. A key sent
-    # when no form is waiting is ignored, so the same keys fit both environments.
-    KEYS = [b"y", b"\r", b"\r", b"n"]
+    # Each entry is the prompt text, the key to answer it, and how long to wait
+    # for it. The systemd unit prompt appears only on some hosts, so it gets a
+    # short wait and is skipped when absent.
+    PROMPTS = [
+        (b"Do you hold a Spine licence", b"y", 20.0),
+        (b"Models folder", b"\r", 20.0),
+        (b"Choose a backend", b"\r", 20.0),
+        (b"opt-in systemd", b"n", 5.0),
+    ]
 
     def test_happy_path_accepts_licence_and_installs(self):
-        output = self.drive_pty(self.KEYS, "--offline")
+        output = self.drive_pty(self.PROMPTS, "--offline")
         self.assertIn("setup complete", output)
         self.assertTrue((self.home / ".local/bin/spinewall").is_file())
         self.assertTrue((self.home / ".config/autostart/spinewall.desktop").is_file())
 
     def test_no_models_path_offers_a_folder(self):
-        output = self.drive_pty(self.KEYS, "--offline")
+        output = self.drive_pty(self.PROMPTS, "--offline")
         self.assertIn("No models were found", output)
         self.assertIn("spinewall rescan", output)
 

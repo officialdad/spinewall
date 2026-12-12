@@ -2,6 +2,7 @@ package view
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -446,6 +447,88 @@ func TestSupervisorRetiresRefusedRelaunchForUnpluggedMonitor(t *testing.T) {
 	if got := screencount(t, record, "3440x1440+0+0"); got != 1 {
 		t.Errorf("surviving DP-2 window ran %d times, want 1:\n%s", got, readAll(record))
 	}
+}
+
+// TestMemoryBytesCountsResidentAndSwap proves the watchdog sums RssAnon,
+// RssShmem and VmSwap, and ignores VmRSS, which falls under memory pressure and
+// would hide the leak.
+func TestMemoryBytesCountsResidentAndSwap(t *testing.T) {
+	status := []byte("Name:\tspinewall-view\n" +
+		"VmRSS:\t   900000 kB\n" +
+		"RssAnon:\t   100000 kB\n" +
+		"RssShmem:\t     2000 kB\n" +
+		"VmSwap:\t     3000 kB\n")
+	got, err := memBytes(status)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := int64((100000 + 2000 + 3000) * 1024)
+	if got != want {
+		t.Fatalf("memBytes = %d, want %d", got, want)
+	}
+
+	if _, err := memBytes([]byte("Name:\tspinewall-view\nVmRSS:\t   1000 kB\n")); err == nil {
+		t.Fatal("memBytes accepted a status without the private memory fields")
+	}
+}
+
+// TestSupervisorRestartsAWindowOverMemoryLimit proves the watchdog leaves a view
+// under the limit running, then restarts one whose native memory crosses the
+// limit. A fake /proc reader makes the threshold deterministic.
+func TestSupervisorRestartsAWindowOverMemoryLimit(t *testing.T) {
+	dir := t.TempDir()
+	record := filepath.Join(dir, "runs")
+	fake := filepath.Join(dir, "spinewall-view")
+	script := "#!/bin/sh\ntrap 'exit 0' TERM\nprintf 'run\\n' >> " + record + "\nwhile true; do sleep 0.2; done\n"
+	if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	status := statusBody(100 * 1024) // 100 MiB, under the limit
+	readStatus := func(int) ([]byte, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return status, nil
+	}
+	sup := NewSupervisor(SuperviseOptions{
+		Binary:       fake,
+		APIBase:      "http://127.0.0.1:8777",
+		Env:          os.Environ(),
+		ReadStatus:   readStatus,
+		ListMonitors: func(context.Context) ([]Monitor, error) { return []Monitor{{Name: "DP-2", Geometry: "1x1+0+0"}}, nil },
+		PollInterval: 30 * time.Millisecond,
+	})
+	stop := make(chan struct{})
+	done := make(chan error, 1)
+	go func() { done <- sup.Run(nil, stop) }()
+	defer func() {
+		close(stop)
+		<-done
+	}()
+
+	if !waitFor(t, 5*time.Second, func() bool { return lines(t, record) == 1 }) {
+		t.Fatalf("window did not start:\n%s", readAll(record))
+	}
+	// Several polls pass while under the limit, so a restart would show up here.
+	time.Sleep(300 * time.Millisecond)
+	if got := lines(t, record); got != 1 {
+		t.Fatalf("window under the limit restarted: %d runs", got)
+	}
+
+	// Cross the limit. The next poll signals the process and the restart pause
+	// brings it back, so a second run appears.
+	mu.Lock()
+	status = statusBody(1600 * 1024) // 1.6 GiB, over the limit
+	mu.Unlock()
+	if !waitFor(t, 5*time.Second, func() bool { return lines(t, record) >= 2 }) {
+		t.Fatalf("window over the limit was not restarted:\n%s", readAll(record))
+	}
+}
+
+// statusBody renders a /proc/<pid>/status body whose private memory is anonKB.
+func statusBody(anonKB int) []byte {
+	return []byte(fmt.Sprintf("Name:\tspinewall-view\nVmRSS:\t%d kB\nRssAnon:\t%d kB\nRssShmem:\t0 kB\nVmSwap:\t0 kB\n", anonKB, anonKB))
 }
 
 // waitFor polls cond until it is true or the deadline passes.

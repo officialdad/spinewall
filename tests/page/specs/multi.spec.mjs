@@ -129,3 +129,77 @@ test("edit-mode drag moves the selected character in multi mode", async ({ open,
   await expect.poll(async () => (await chars())[0].x).toBeGreaterThan(left.x);
   expect((await chars())[1].x).toBeCloseTo(0.3, 5);
 });
+
+// The stage clears each layer once per painted frame, so counting clears on the
+// stage canvases measures the draw rate. Below MANY_CHARACTERS characters the
+// loop must cap at 30 fps (33 ms) instead of painting on every refresh.
+test("the stage loop caps drawing at 30 fps", async ({ open, page }) => {
+  await page.addInitScript(() => {
+    window.__stageFrames = [];
+    const wrap = (proto) => {
+      if (!proto) return;
+      const clear = proto.clear;
+      proto.clear = function (...args) {
+        if (this.canvas?.parentElement?.id === "layers") {
+          const now = performance.now();
+          const frames = window.__stageFrames;
+          // One clear per layer per frame: drop a second clear in the same frame.
+          if (!frames.length || now - frames[frames.length - 1] > 5) frames.push(now);
+        }
+        return clear.apply(this, args);
+      };
+    };
+    wrap(window.WebGLRenderingContext && WebGLRenderingContext.prototype);
+    wrap(window.WebGL2RenderingContext && WebGL2RenderingContext.prototype);
+  });
+  await open({ model: A });
+  await setLayout([{ model: A, x: 0, y: 0, scale: 1 }]);
+  await expect.poll(() => page.locator("#layers canvas").count()).toBe(1);
+  // Wait for the loop to paint, then measure a clean window.
+  await expect.poll(() => page.evaluate(() => window.__stageFrames.length)).toBeGreaterThan(5);
+  await page.evaluate(() => { window.__stageFrames.length = 0; });
+  await page.waitForTimeout(1200);
+  const frames = await page.evaluate(() => window.__stageFrames);
+  expect(frames.length).toBeGreaterThan(10);
+  const gaps = frames.slice(1).map((t, i) => t - frames[i]);
+  // A 60 fps loop leaves ~16.7 ms gaps; the cap only draws after 33 - 2 ms.
+  expect(Math.min(...gaps)).toBeGreaterThan(28);
+  const seconds = (frames[frames.length - 1] - frames[0]) / 1000;
+  expect((frames.length - 1) / seconds).toBeLessThan(42);
+});
+
+// The single-character stage uses the Spine player loop, which has its own requestAnimationFrame.
+test("the single-character player loop caps drawing at 30 fps", async ({ open, page }) => {
+  await page.addInitScript(() => {
+    window.__playerFrames = [];
+    const wrap = (proto) => {
+      if (!proto) return;
+      const clear = proto.clear;
+      proto.clear = function (...args) {
+        if (this.canvas?.closest?.("#p")) {
+          const now = performance.now();
+          const frames = window.__playerFrames;
+          // One clear per layer per frame: drop a second clear in the same frame.
+          if (!frames.length || now - frames[frames.length - 1] > 5) frames.push(now);
+        }
+        return clear.apply(this, args);
+      };
+    };
+    wrap(window.WebGLRenderingContext && WebGLRenderingContext.prototype);
+    wrap(window.WebGL2RenderingContext && WebGL2RenderingContext.prototype);
+  });
+  await open({ model: A });
+  await expect.poll(reported(A)).toBeTruthy();
+  expect((await get("/state")).characters).toHaveLength(0);
+  // Wait for the loop to paint, then measure a clean window.
+  await expect.poll(() => page.evaluate(() => window.__playerFrames.length)).toBeGreaterThan(5);
+  await page.evaluate(() => { window.__playerFrames.length = 0; });
+  await page.waitForTimeout(1200);
+  const frames = await page.evaluate(() => window.__playerFrames);
+  expect(frames.length).toBeGreaterThan(10);
+  const gaps = frames.slice(1).map((t, i) => t - frames[i]);
+  // A 60 fps loop leaves ~16.7 ms gaps; the cap only draws after 33 - 2 ms.
+  expect(Math.min(...gaps)).toBeGreaterThan(28);
+  const seconds = (frames[frames.length - 1] - frames[0]) / 1000;
+  expect((frames.length - 1) / seconds).toBeLessThan(42);
+});
