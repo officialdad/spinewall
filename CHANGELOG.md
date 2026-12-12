@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.2](https://github.com/officialdad/spinewall/compare/v0.7.1...v0.7.2) (2026-12-12)
+
+
+### Bug Fixes
+
+* **view:** cap frame rate and restart views over a memory limit ([#40](https://github.com/officialdad/spinewall/issues/40)) ([30fb08f](https://github.com/officialdad/spinewall/commit/30fb08f4f10282b360019c3d919a6935249d5b45))
+
 ## [0.7.1](https://github.com/officialdad/spinewall/compare/v0.7.0...v0.7.1) (2026-11-28)
 
 
