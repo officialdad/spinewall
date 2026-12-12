@@ -41,18 +41,26 @@ async function ready(page, url) {
 }
 
 // Count of non-black pixels in the canvas. A blank stage means nothing drew.
+// The page caps drawing at 30 fps and the player canvas does not keep its buffer, so a read on a frame the
+// page skipped sees a cleared canvas. Read on several frames and keep the best.
 const drawn = (page) => page.evaluate(() => {
   const c = document.querySelector("#p canvas, #layers canvas");
   const snap = document.createElement("canvas");
   snap.width = c.width; snap.height = c.height;
   const g = snap.getContext("2d");
-  return new Promise((resolve) => requestAnimationFrame(() => {
-    g.drawImage(c, 0, 0);
-    const d = g.getImageData(0, 0, snap.width, snap.height).data;
-    let n = 0;
-    for (let i = 0; i < d.length; i += 16) if (d[i] + d[i + 1] + d[i + 2] > 30) n++;
-    resolve(n);
-  }));
+  return new Promise((resolve) => {
+    let best = 0, frames = 0;
+    const read = () => {
+      g.clearRect(0, 0, snap.width, snap.height);
+      g.drawImage(c, 0, 0);
+      const d = g.getImageData(0, 0, snap.width, snap.height).data;
+      let n = 0;
+      for (let i = 0; i < d.length; i += 16) if (d[i] + d[i + 1] + d[i + 2] > 30) n++;
+      best = Math.max(best, n);
+      if (++frames < 6) requestAnimationFrame(read); else resolve(best);
+    };
+    requestAnimationFrame(read);
+  });
 });
 
 const openEdit = (page) => page.getByRole("button", { name: "Edit", exact: true }).click();
