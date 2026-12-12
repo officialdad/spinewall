@@ -2,11 +2,14 @@ package view
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -14,6 +17,12 @@ import (
 // restartPause is how long to wait before restarting a window that exited on its
 // own, so a crash loop does not peg a core.
 const restartPause = 2 * time.Second
+
+// memoryLimit bounds one view's native memory. Qt WebEngine leaks below spinewall
+// while the page paints, so a view that crosses this line is restarted before the
+// leak can exhaust the machine. At the measured 113 MB/h a view reaches 1.5 GiB
+// in about 13 h.
+const memoryLimit = 1536 << 20
 
 // monitorPoll is how often the supervisor re-reads the compositor's monitors. A
 // display reconfigure does not kill a window, so the supervisor must notice the
@@ -38,6 +47,7 @@ type Supervisor struct {
 	backend string
 	logf    func(string)
 	list    func(context.Context) ([]Monitor, error)
+	status  func(int) ([]byte, error)
 	poll    time.Duration
 }
 
@@ -60,6 +70,9 @@ type SuperviseOptions struct {
 	// asks the launcher for them. A test sets it to change the topology without
 	// a real compositor. The supervisor cancels ctx on a timeout or on stop.
 	ListMonitors func(ctx context.Context) ([]Monitor, error)
+	// ReadStatus overrides how the supervisor reads a view's /proc status. Nil
+	// reads /proc/<pid>/status. A test injects a fake reader.
+	ReadStatus func(pid int) ([]byte, error)
 	// PollInterval is how often to re-read the monitors. Zero uses monitorPoll.
 	PollInterval time.Duration
 }
@@ -82,11 +95,17 @@ func NewSupervisor(opts SuperviseOptions) *Supervisor {
 	if list == nil {
 		list = func(ctx context.Context) ([]Monitor, error) { return ListMonitors(ctx, opts.Binary, opts.Env) }
 	}
+	status := opts.ReadStatus
+	if status == nil {
+		status = func(pid int) ([]byte, error) {
+			return os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
+		}
+	}
 	poll := opts.PollInterval
 	if poll <= 0 {
 		poll = monitorPoll
 	}
-	return &Supervisor{bin: opts.Binary, env: opts.Env, apiBase: opts.APIBase, layer: layer, backend: backend, logf: logf, list: list, poll: poll}
+	return &Supervisor{bin: opts.Binary, env: opts.Env, apiBase: opts.APIBase, layer: layer, backend: backend, logf: logf, list: list, status: status, poll: poll}
 }
 
 // window is one monitor's launcher process, kept alive by its own goroutine
@@ -95,6 +114,37 @@ type window struct {
 	monitor Monitor
 	retire  chan struct{}
 	done    chan struct{}
+	mu      sync.Mutex
+	proc    *os.Process
+}
+
+// setProc records the launcher process, or clears it while the window is
+// between restarts.
+func (w *window) setProc(p *os.Process) {
+	w.mu.Lock()
+	w.proc = p
+	w.mu.Unlock()
+}
+
+// pid returns the launcher's pid, or 0 while it is between restarts.
+func (w *window) pid() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.proc == nil {
+		return 0
+	}
+	return w.proc.Pid
+}
+
+// terminate asks the launcher to exit. The window's own restart loop then brings
+// it back after the restart pause.
+func (w *window) terminate() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.proc == nil {
+		return nil
+	}
+	return w.proc.Signal(syscall.SIGTERM)
 }
 
 // Run starts a window per monitor and blocks until stop closes and every window
@@ -132,6 +182,7 @@ func (s *Supervisor) Run(monitors []Monitor, stop <-chan struct{}) error {
 		case <-stop:
 			return nil
 		case <-ticker.C:
+			s.enforceMemory(running)
 			pollCtx, cancelPoll := context.WithTimeout(context.Background(), listTimeout)
 			next, err := s.listMonitors(pollCtx, stop)
 			cancelPoll()
@@ -247,9 +298,14 @@ func (s *Supervisor) runWindow(w *window, stop <-chan struct{}) {
 			}
 			continue
 		}
+		w.setProc(cmd.Process)
 
 		exited := make(chan error, 1)
-		go func() { exited <- cmd.Wait() }()
+		go func() {
+			err := cmd.Wait()
+			w.setProc(nil)
+			exited <- err
+		}()
 		select {
 		case <-stop:
 			_ = cmd.Process.Signal(syscall.SIGTERM)
@@ -269,6 +325,62 @@ func (s *Supervisor) runWindow(w *window, stop <-chan struct{}) {
 			}
 		}
 	}
+}
+
+// enforceMemory restarts any window whose launcher has grown past memoryLimit.
+// It signals the process and leaves the window's own loop to relaunch it after
+// the restart pause, so the existing restart path bounds the leak.
+func (s *Supervisor) enforceMemory(running map[string]*window) {
+	for _, w := range running {
+		pid := w.pid()
+		if pid <= 0 {
+			continue
+		}
+		status, err := s.status(pid)
+		if err != nil {
+			continue
+		}
+		used, err := memBytes(status)
+		if err != nil {
+			s.logf(fmt.Sprintf("view on %s memory: %v", monitorName(w.monitor), err))
+			continue
+		}
+		if used <= memoryLimit {
+			continue
+		}
+		s.logf(fmt.Sprintf("view on %s uses %d MiB, over the %d MiB limit, restarting",
+			monitorName(w.monitor), used>>20, memoryLimit>>20))
+		if err := w.terminate(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+			s.logf(fmt.Sprintf("view on %s stop for memory: %v", monitorName(w.monitor), err))
+		}
+	}
+}
+
+// memBytes returns a process's private resident bytes plus its swapped bytes,
+// from a /proc/<pid>/status body. VmRSS is not used: the kernel evicts file-backed
+// pages under memory pressure, so it falls while the leak keeps growing.
+func memBytes(status []byte) (int64, error) {
+	var total int64
+	var seen int
+	for _, line := range strings.Split(string(status), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		switch fields[0] {
+		case "RssAnon:", "RssShmem:", "VmSwap:":
+			kB, err := strconv.ParseInt(fields[1], 10, 64)
+			if err != nil {
+				return 0, fmt.Errorf("parse %s: %w", fields[0], err)
+			}
+			total += kB * 1024
+			seen++
+		}
+	}
+	if seen != 3 {
+		return 0, fmt.Errorf("status is missing a memory field")
+	}
+	return total, nil
 }
 
 func monitorName(m Monitor) string {
