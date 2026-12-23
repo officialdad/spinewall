@@ -8,27 +8,27 @@ Live 2D wallpaper for the Linux desktop, played with the Spine runtimes. KDE Pla
 |---|---|
 | `theme/index.html` | The wallpaper page. Draws the model, handles click, drag, wheel. |
 | `theme/local-host.js` | Local mode. Mirrors the server state logic in the page. Change it together with `server/spinewall-server.py` and `internal/state`. |
-| `theme/embed.go` | Embeds `theme/index.html` and `theme/local-host.js` into the Go binary. Never embeds the Spine players. |
+| `theme/embed.go` | Embeds `theme/index.html`, `theme/local-host.js`, and `theme/spinewall.theme` into the Go binary. Never embeds the Spine players. |
 | `server/spinewall-server.py` | Local HTTP server on `127.0.0.1:8777`. Holds state, scans models, serves model files. |
-| `cmd/spinewall` | Go binary. `spinewall serve` is a drop-in for the Python server (phase 1 of the portable plan); `serve --with-view` also runs the native view. `view` runs the launcher alone. Any other argument is a client command (phase 3), including `edit [on\|off]` and `mask`. Standard library plus `godbus` for `--screen current`, `CGO_ENABLED=0`. |
+| `cmd/spinewall` | Go binary. `spinewall serve` is a drop-in for the Python server; `serve --with-view` also runs the native view. `view` runs the launcher alone. `runtime`, `doctor`, `setup`, `install`, `uninstall`, `build-theme`, and `version` also run locally. Any other argument is a client command, including `edit [on\|off]` and `mask`. Built with `CGO_ENABLED=0`. |
 | `internal/api` | Go HTTP handlers, guards (Host and Origin allowlists, `Sec-Fetch-Site`), body caps, model file serving. |
 | `internal/state` | Go stage, characters, presets and prefs. One lock, no global state swap. |
 | `internal/runtime` | Go runtime pins, fetch, verify and serve. Never embeds the players. |
-| `internal/cli` | Go client commands: percent-encoding, 3-argument limit, exit codes, shortcut log, `--screen current` over D-Bus on KDE. |
+| `internal/cli` | Go client commands: percent-encoding, 3-argument limit, exit codes, shortcut log, `--screen current` over D-Bus on KDE, `hyprctl` on Hyprland, and `swaymsg` on sway. |
 | `internal/scan` | Go model scan, version sniff, atlas regions, kind detection. |
 | `internal/doctor` | `spinewall doctor`: session, desktop, layer-shell, GPU, web engine, systemd and network detection, with the distro package command. Never runs a package manager. |
 | `internal/install` | `spinewall install` and `uninstall`: the install manifest with a sha256 per file, the XDG autostart entry, the opt-in systemd unit, and `uninstall --legacy`. Prepares either backend: the webwallpaper theme, or the native view. |
-| `internal/view` | Native layer-shell backend: detects the compositor and toolchain, embeds `launcher.cpp` and `view.qml`, builds the launcher on the user's machine (`CGO_ENABLED=0`, QtWebEngine must not be linked into the Go binary), and runs one window per monitor. Sets the input mask and reloads on resume. |
+| `internal/view` | Native view backend, on layer-shell or X11: detects the compositor and toolchain, embeds `launcher.cpp`, `view.qml`, and `view-x11.qml`, builds the launcher on the user's machine (`CGO_ENABLED=0`, QtWebEngine must not be linked into the Go binary), and runs one window per monitor. Sets the input mask on layer-shell and reloads on resume. |
 | `docs/native-view.md` | How the native backend works: the launcher, the input mask, per-monitor windows, and the reload on resume. |
 | `internal/tui` | `spinewall setup`: the huh and bubbletea wizard. Doctor, licence consent, runtime fetch, models folder, backend choice, install, start and verify. `--yes` runs it non-interactively. |
 | `tests/differential.py` | Starts the Python and Go servers on one state copy and compares decoded JSON for the read endpoints and every `/cmd/*`. |
-| `bin/spinewall` | Deprecated shim. Runs a built `spinewall` binary next to it. The CLI is the Go binary; the installer phase removes the shim. |
+| `bin/spinewall` | Deprecated shim. Runs a built `spinewall` binary next to it. The CLI is the Go binary. |
 | `plasma/desktopcontainment.patch` | Patch for a local copy of the Plasma desktop containment. |
-| `scripts/install.sh` | The POSIX sh bootstrap only. Downloads the release binary, checks `SHA256SUMS` and the minisign signature, installs to `~/.local/bin`, then runs `spinewall setup`. It no longer installs files or fetches runtimes itself. |
+| `scripts/install.sh` | The POSIX sh bootstrap only. Downloads the release binary, checks `SHA256SUMS` and the minisign signature, installs to `~/.local/bin`, then runs `spinewall setup`. It installs only the binary and never fetches runtimes itself. |
 | `scripts/package-windows.py` | Builds the Lively zip and the Wallpaper Engine files from a model directory. Runs the page in local mode. Windows is unconfirmed (issue #2). It runs `spinewall build-theme DIR`, so the runtime pins stay in the Go binary. |
 | `docs/windows.md` | Windows steps for Lively and Wallpaper Engine. |
 | `scripts/patch-plasmoid.sh` | Applies the patch to a local copy of the containment. |
-| `systemd/spinewall.service` | The hardened user unit template. `spinewall setup` can generate it as an opt-in; the XDG autostart entry is the default. |
+| `systemd/spinewall.service` | The old Python server's user unit. Setup does not read it. `unitFile` in `internal/install` generates the opt-in unit for the Go binary; the XDG autostart entry is the default. |
 | `docs/demo/models/` | Sample models for the Pages demo (list in `models/index.json`). Neutral display names only. |
 | `scripts/build-demo.py` | Builds the Pages demo from `theme/index.html` in local mode, with one pinned CDN player. `.github/workflows/pages.yml` runs it. |
 | `docs/assets.md` | Model directory layout and `model.json` keys. |
@@ -54,7 +54,7 @@ Live 2D wallpaper for the Linux desktop, played with the Spine runtimes. KDE Pla
 - Local mode (`?local=<index url>` or `window.SPINEWALL_LOCAL`) routes every state call through `api()` to `theme/local-host.js`, with no server. It keeps state, prefs, and layout in `localStorage`. Thumbnails stay in memory. Server mode stays the default and never loads the index.
 - The page drops animations that draw no image slot, such as an animation that hides every region and mesh. `drawingAnimations` decides, and a model with no drawing animation keeps all of them.
 - Server state keys are `model`, `animation`, `rev`, `scale`, `x`, `y`, `vrev`, `auto`, `preset`, `characters`, `crev`. The page and server share them. Change both together.
-- A stage is one set of state keys. Each monitor has one, found by `?screen=KEY` on every page request, and the default stage serves `screen=` and a lone monitor. The server creates a stage only when a page asks, up to 16, as a copy of the stage a person changed last (the default stage until one changes). A page that reloads while the monitor layout changes asks for a new key, and the copy keeps the screen on the chosen preset. A command with no `screen` runs on every stage. A command with `screen` runs on that stage and answers 404 for a name it does not know. `save-preset` and `delete-preset` run once. The page derives the key from the screen geometry when `screen.isExtended`, and `?screen=` overrides it. Local mode has one stage.
+- A stage is one set of state keys. Each monitor has one, found by `?screen=KEY` on every page request, and the default stage serves `screen=` and a lone monitor. The server creates a stage only when a page asks, up to 16, as a copy of the stage a person changed last (the default stage until one changes). A page that reloads while the monitor layout changes asks for a new key, and the copy keeps the screen on the chosen preset. A command with no `screen` runs on every stage. A command with `screen` runs on that stage and answers 404 for a name it does not know. `save-preset`, `update-preset`, `rename-preset`, and `delete-preset` run once. The page derives the key from the screen geometry when `screen.isExtended`, and `?screen=` overrides it. Local mode has one stage.
 - `preset` is the name this stage loaded or saved last. `next-preset` and `prev-preset` step from it through the preset list, wrap, and skip a preset with no model left. A delete clears it on every stage. It bumps no revision, so the page reads it on each poll.
 - `characters` is a list of `{uid, model, animation, x, y, scale, auto}` in z order, last on top. `crev` bumps on each change. An empty list means single-character mode, which uses the old keys alone. The list persists in `layout.json` (env `SPINEWALL_LAYOUT`), apart from `STATE_FILE`.
 - Several characters share one canvas per Spine runtime. Layers stack by their topmost character, so characters of different runtimes interleave by layer only. Two overlapping characters of different versions can draw in the wrong order.
@@ -88,7 +88,7 @@ Live 2D wallpaper for the Linux desktop, played with the Spine runtimes. KDE Pla
 
 ## Check a change
 
-1. Build and install the binary: `CGO_ENABLED=0 go build -o spinewall ./cmd/spinewall`, then `./spinewall setup --yes`. It installs and restarts the server.
+1. Build and install the binary: `CGO_ENABLED=0 go build -o spinewall ./cmd/spinewall`, then `./spinewall setup --yes`. Setup starts a server only when none answers on the port. Stop a running server first, or the old binary keeps serving.
 2. Run `spinewall info`. Check `models`, `skipped`, and `input`.
 3. Test on the real desktop. Click in normal mode and check `input.fired` rises. Drag and wheel in edit mode.
 4. A bug fix needs a reproduction in the real wallpaper first, not only in a browser tab.
